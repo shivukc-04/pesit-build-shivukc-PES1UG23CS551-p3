@@ -55,6 +55,13 @@ def main() -> None:
         },
     )
 
+    st.download_button(
+        label="Download Hub Breach Report (CSV)",
+        data=summary_df.to_csv(index=False),
+        file_name="hub_breach_report.csv",
+        mime="text/csv",
+    )
+
     anomalies_df = get_anomalies(evaluated_df)
     with st.expander(f"Data Anomalies ({len(anomalies_df)})", expanded=False):
         st.caption(
