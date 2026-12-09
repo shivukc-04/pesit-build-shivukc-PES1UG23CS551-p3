@@ -22,8 +22,8 @@ TIMESTAMP_FORMATS = (
 
 
 def parse_timestamp(value: object) -> pd.Timestamp:
-    """Parse mixed-format timestamp strings into pandas Timestamp (or NaT)."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    """Parse mixed-format timestamp strings (ISO or DD/MM/YYYY) into Timestamp or NaT."""
+    if value is None or pd.isna(value):
         return pd.NaT
     text = str(value).strip()
     if not text:
@@ -47,15 +47,17 @@ def load_holidays(path: Path) -> Dict[str, Set[date]]:
             parts = line.split()
             if len(parts) < 2:
                 continue
-            hub, date_str = parts[0], parts[1]
+            hub, date_str = parts[0].strip(), parts[1].strip()
             holiday_date = datetime.strptime(date_str, "%Y-%m-%d").date()
             holidays.setdefault(hub, set()).add(holiday_date)
     return holidays
 
 
 def load_shipments(path: Path) -> pd.DataFrame:
-    """Load shipments CSV and parse all timestamp columns."""
+    """Load shipments CSV, normalize IDs/hubs, and parse timestamp columns."""
     df = pd.read_csv(path, dtype={"shipment_id": str, "hub": str})
+    df["shipment_id"] = df["shipment_id"].str.strip()
+    df["hub"] = df["hub"].str.strip()
     for col in ("created_at", "promised_by", "delivered_at"):
         df[col] = df[col].apply(parse_timestamp)
     return df
@@ -74,12 +76,44 @@ def adjust_for_holidays(
     return adjusted
 
 
+def _detect_anomalies(
+    df: pd.DataFrame,
+    holidays: Dict[str, Set[date]],
+) -> pd.DataFrame:
+    """Flag data-quality anomalies: promised_by < created_at and holiday deliveries."""
+    df["is_invalid_promise"] = (
+        df["promised_by"].notna()
+        & df["created_at"].notna()
+        & (df["promised_by"] < df["created_at"])
+    )
+
+    def _delivered_on_holiday(row: pd.Series) -> bool:
+        delivered = row["delivered_at"]
+        if pd.isna(delivered):
+            return False
+        return delivered.date() in holidays.get(row["hub"], set())
+
+    df["is_holiday_delivery"] = df.apply(_delivered_on_holiday, axis=1)
+    df["has_anomaly"] = df["is_invalid_promise"] | df["is_holiday_delivery"]
+
+    def _format_reasons(row: pd.Series) -> str:
+        reasons = []
+        if row["is_invalid_promise"]:
+            reasons.append("promised_before_created")
+        if row["is_holiday_delivery"]:
+            reasons.append("delivered_on_holiday")
+        return "; ".join(reasons)
+
+    df["anomaly_reasons"] = df.apply(_format_reasons, axis=1)
+    return df
+
+
 def evaluate_shipments(
     shipments_df: pd.DataFrame,
     holidays: Dict[str, Set[date]],
     report_date: date = DEFAULT_REPORT_DATE,
 ) -> pd.DataFrame:
-    """Compute effective deadlines, due status, and SLA breach status per shipment."""
+    """Compute effective deadlines, due/SLA status, and anomaly flags per shipment."""
     df = shipments_df.copy()
 
     df["effective_promised_by"] = df.apply(
@@ -96,7 +130,7 @@ def evaluate_shipments(
         if not row["is_due"]:
             return "Not Yet Due"
         delivered = row["delivered_at"]
-        if pd.isna(delivered):
+        if pd.isna(delivered) or delivered.date() > report_date:
             return "Breached"
         if delivered <= row["effective_promised_by"]:
             return "On Time"
@@ -105,12 +139,38 @@ def evaluate_shipments(
     df["status"] = df.apply(_classify_status, axis=1)
     df["is_on_time"] = df["status"] == "On Time"
     df["is_breached"] = df["status"] == "Breached"
-    return df
+    return _detect_anomalies(df, holidays)
 
 
-def summarize_by_hub(evaluated_df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate shipment metrics per hub for all due shipments."""
-    due_df = evaluated_df[evaluated_df["is_due"]]
+def get_anomalies(evaluated_df: pd.DataFrame) -> pd.DataFrame:
+    """Return all shipments flagged with any data-quality or operational anomaly."""
+    cols = [
+        "shipment_id",
+        "hub",
+        "created_at",
+        "promised_by",
+        "delivered_at",
+        "status",
+        "anomaly_reasons",
+    ]
+    return evaluated_df.loc[evaluated_df["has_anomaly"], cols].reset_index(drop=True)
+
+
+def summarize_by_hub(
+    evaluated_df: pd.DataFrame,
+    exclude_invalid_promises: bool = False,
+) -> pd.DataFrame:
+    """Aggregate shipment metrics per hub for due shipments.
+
+    By default, shipments with ``promised_by < created_at`` remain flagged and
+    counted in SLA totals (classified as Breached); set
+    ``exclude_invalid_promises=True`` to omit those corrupt rows from totals.
+    """
+    due_mask = evaluated_df["is_due"]
+    if exclude_invalid_promises:
+        due_mask = due_mask & ~evaluated_df["is_invalid_promise"]
+    due_df = evaluated_df[due_mask]
+
     if due_df.empty:
         return pd.DataFrame(
             columns=[
@@ -149,9 +209,13 @@ def summarize_by_hub(evaluated_df: pd.DataFrame) -> pd.DataFrame:
 def build_hub_report(
     data_dir: Path = BASE_DIR,
     report_date: date = DEFAULT_REPORT_DATE,
+    exclude_invalid_promises: bool = False,
 ) -> pd.DataFrame:
     """Load data files from data_dir and return the per-hub SLA summary table."""
     shipments = load_shipments(data_dir / SHIPMENTS_FILENAME)
     holidays = load_holidays(data_dir / HOLIDAYS_FILENAME)
     evaluated = evaluate_shipments(shipments, holidays, report_date=report_date)
-    return summarize_by_hub(evaluated)
+    return summarize_by_hub(
+        evaluated,
+        exclude_invalid_promises=exclude_invalid_promises,
+    )
